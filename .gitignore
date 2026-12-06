@@ -1,1 +1,26 @@
 /target
+
+# Test images dropped in the repo root
+/*.avif
+/*.bmp
+/*.dds
+/*.exr
+/*.ff
+/*.gif
+/*.hdr
+/*.heic
+/*.heif
+/*.ico
+/*.jpeg
+/*.jpg
+/*.jxl
+/*.pbm
+/*.pgm
+/*.png
+/*.pnm
+/*.ppm
+/*.qoi
+/*.tga
+/*.tif
+/*.tiff
+/*.webp
