@@ -10,7 +10,7 @@ use std::task::{Context, Poll, Waker};
 use winit::window::Window;
 
 use crate::decode::Image;
-use crate::menu::Menu;
+use crate::ui::Layer;
 use crate::render::Background;
 use crate::view::Placement;
 const CHECKER_SIZE: f32 = 8.0;
@@ -310,7 +310,7 @@ struct Uploaded {
     has_alpha: bool,
 }
 
-/// A menu panel's texture, drawn over the image.
+/// A layer's texture (menu panel, color picker), drawn over the image.
 struct Overlay {
     tile: Tile,
     version: u64,
@@ -325,7 +325,7 @@ pub struct Renderer {
     /// just the background behind it.
     backdrop: Tile,
     image: Option<Uploaded>,
-    /// One per open menu panel, in drawing order.
+    /// One per layer over the image, in drawing order.
     overlays: Vec<Overlay>,
 }
 
@@ -459,18 +459,18 @@ impl Renderer {
         }
     }
 
-    /// Uploads the menu's panels that changed since the last call; `None` hides the menu.
-    fn set_overlays(&mut self, menu: Option<&Menu>) {
+    /// Uploads the layers that changed since the last call.
+    fn set_overlays(&mut self, layers: &[&Layer]) {
         let mut old = std::mem::take(&mut self.overlays).into_iter();
         let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
-        for panel in menu.into_iter().flat_map(Menu::panels) {
+        for layer in layers {
             let overlay = match old.next() {
-                Some(o) if o.version == panel.version => o,
+                Some(o) if o.version == layer.version => o,
                 prev => {
-                    let reuse = prev.filter(|o| (o.tile.width, o.tile.height) == (panel.width, panel.height));
-                    let tile = reuse.map_or_else(|| self.ctx.create_tile(0, 0, panel.width, panel.height, 1), |o| o.tile);
-                    self.write_tile(&mut encoder, &tile, panel.width, &panel.pixels);
-                    Overlay { tile, version: panel.version }
+                    let reuse = prev.filter(|o| (o.tile.width, o.tile.height) == (layer.width, layer.height));
+                    let tile = reuse.map_or_else(|| self.ctx.create_tile(0, 0, layer.width, layer.height, 1), |o| o.tile);
+                    self.write_tile(&mut encoder, &tile, layer.width, &layer.pixels);
+                    Overlay { tile, version: layer.version }
                 }
             };
             self.overlays.push(overlay);
@@ -483,8 +483,9 @@ impl Renderer {
         self.ctx.queue.write_buffer(buffer, 0, &bytes);
     }
 
-    pub fn render(&mut self, placement: Placement, menu: Option<&Menu>, background: Background) {
-        self.set_overlays(menu);
+    /// Draws the image over `background`, with `layers` on top.
+    pub fn render(&mut self, placement: Placement, layers: &[&Layer], background: Background) {
+        self.set_overlays(layers);
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -558,20 +559,18 @@ impl Renderer {
             }
         }
 
-        if let Some(menu) = menu {
-            for (overlay, panel) in self.overlays.iter().zip(menu.panels()) {
-                // Drawn opaque at whole pixels, so it samples texels 1:1.
-                let (x0, y0) = (panel.x as f32, panel.y as f32);
-                let (x1, y1) = (x0 + panel.width as f32, y0 + panel.height as f32);
-                self.write_params(&overlay.tile.params, [
-                    [x0 / ww * 2.0 - 1.0, 1.0 - y0 / wh * 2.0, x1 / ww * 2.0 - 1.0, 1.0 - y1 / wh * 2.0],
-                    [0.0, 0.0, 1.0, 0.0],
-                    [0.0, 1.0, 0.0, 0.0],
-                    [0.0, srgb_flag, CHECKER_SIZE, 0.0],
-                    [0.0; 4],
-                    [0.0; 4],
-                ]);
-            }
+        for (overlay, layer) in self.overlays.iter().zip(layers) {
+            // Drawn opaque at whole pixels, so it samples texels 1:1.
+            let (x0, y0) = (layer.x as f32, layer.y as f32);
+            let (x1, y1) = (x0 + layer.width as f32, y0 + layer.height as f32);
+            self.write_params(&overlay.tile.params, [
+                [x0 / ww * 2.0 - 1.0, 1.0 - y0 / wh * 2.0, x1 / ww * 2.0 - 1.0, 1.0 - y1 / wh * 2.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, srgb_flag, CHECKER_SIZE, 0.0],
+                [0.0; 4],
+                [0.0; 4],
+            ]);
         }
 
         let mut encoder = self.ctx.device.create_command_encoder(&Default::default());

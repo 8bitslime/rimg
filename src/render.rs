@@ -1,7 +1,7 @@
 use std::thread;
 
 use crate::decode::Image;
-use crate::menu::Panel;
+use crate::ui::Layer;
 use crate::view::Placement;
 
 /// Window background around the image.
@@ -14,8 +14,8 @@ pub enum Background {
     #[default]
     CheckeredDark,
     CheckeredLight,
-    /// The window background color.
-    Solid,
+    /// A single color, 0x00RRGGBB.
+    Solid(u32),
 }
 
 impl Background {
@@ -24,7 +24,7 @@ impl Background {
         match self {
             Background::CheckeredDark => (0x464646, 0x333333),
             Background::CheckeredLight => (0xffffff, 0xcccccc),
-            Background::Solid => (BACKGROUND, BACKGROUND),
+            Background::Solid(color) => (color, color),
         }
     }
 }
@@ -122,17 +122,17 @@ fn fill_background(buf: &mut [u32], bw: u32, background: Background) {
     }
 }
 
-/// Copies an opaque overlay (a menu panel) onto the buffer at its position, clipped to the buffer.
-pub fn draw_overlay(buf: &mut [u32], bw: u32, bh: u32, menu: &Panel) {
-    let x0 = menu.x.clamp(0, bw as i32) as usize;
-    let x1 = (menu.x + menu.width as i32).clamp(0, bw as i32) as usize;
-    for row in 0..menu.height as i32 {
-        let y = menu.y + row;
+/// Copies a layer (a menu panel, the color picker) onto the buffer at its position, clipped to the buffer.
+pub fn draw_overlay(buf: &mut [u32], bw: u32, bh: u32, layer: &Layer) {
+    let x0 = layer.x.clamp(0, bw as i32) as usize;
+    let x1 = (layer.x + layer.width as i32).clamp(0, bw as i32) as usize;
+    for row in 0..layer.height as i32 {
+        let y = layer.y + row;
         if y < 0 || y >= bh as i32 || x0 >= x1 {
             continue;
         }
-        let src = &menu.pixels[row as usize * menu.width as usize..][..menu.width as usize];
-        let skip = (x0 as i32 - menu.x) as usize;
+        let src = &layer.pixels[row as usize * layer.width as usize..][..layer.width as usize];
+        let skip = (x0 as i32 - layer.x) as usize;
         buf[y as usize * bw as usize + x0..y as usize * bw as usize + x1].copy_from_slice(&src[skip..skip + (x1 - x0)]);
     }
 }

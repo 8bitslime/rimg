@@ -1,11 +1,18 @@
 mod decode;
+mod export;
 mod gpu;
 mod menu;
+mod picker;
 mod render;
+mod settings;
+mod ui;
 mod view;
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+#[cfg(all(unix, not(target_os = "macos")))]
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -20,7 +27,10 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use decode::Image;
 use menu::{Action, Menu, Pick};
+use picker::Picker;
 use render::Background;
+use settings::Settings;
+use ui::Layer;
 use view::{Placement, View};
 
 type Loaded = decode::Result<Image>;
@@ -34,7 +44,9 @@ enum Event {
     /// Every animation frame has been sent, so playback can loop.
     AnimationComplete,
     Gpu(Result<gpu::GpuContext, String>),
-    Font(Result<menu::Text, String>),
+    Font(Result<ui::Text, String>),
+    /// Where an export was saved, or why it failed.
+    Exported(Result<PathBuf, String>),
 }
 
 /// How long window creation waits for the header probe before picking a default size.
@@ -59,6 +71,8 @@ struct App {
     frames: Vec<decode::Frame>,
     /// Index of the frame on screen.
     frame: usize,
+    /// Whether the image came from the animation decoder (even with one frame).
+    animated: bool,
     /// Whether the decoder has delivered every frame, so playback can loop.
     all_frames: bool,
     paused: bool,
@@ -66,8 +80,8 @@ struct App {
     next_frame_at: Option<Instant>,
     scaled: Option<render::Scaled>,
     view: View,
-    /// What shows through transparent pixels.
-    background: Background,
+    /// The background, saved between runs.
+    settings: Settings,
     cursor: (f64, f64),
     /// Last cursor position while dragging to pan.
     drag: Option<(f64, f64)>,
@@ -77,13 +91,19 @@ struct App {
     gpu: Option<gpu::Renderer>,
     /// Right-click menu, while open.
     menu: Option<Menu>,
+    /// Color picker for the solid background, while open.
+    picker: Option<Picker>,
+    /// Settings from before the picker opened, restored if it's cancelled.
+    before_picker: Settings,
     /// Menu font, loaded in the background after the first frame.
-    text: Option<menu::Text>,
+    text: Option<ui::Text>,
     /// False when `RIMG_RENDERER=cpu`.
     use_gpu: bool,
     /// Starts GPU and font setup after the first CPU frame. Starting it earlier slows that
     /// frame: loading the GPU driver competes with the windowing libraries.
     start_gpu: Option<EventLoopProxy<Event>>,
+    /// For reporting back from background work, such as exports.
+    proxy: EventLoopProxy<Event>,
 }
 
 impl App {
@@ -118,8 +138,10 @@ impl App {
             Some((win, img)) => self.view.placement(win, img),
             None => Placement { zoom: 1.0, x: 0.0, y: 0.0, orientation: Default::default() },
         };
+        // Drawn over the image, bottom first.
+        let layers: Vec<&Layer> = self.menu.iter().flat_map(Menu::layers).chain(self.picker.as_ref().map(|p| &p.layer)).collect();
         if let Some(gpu) = &mut self.gpu {
-            gpu.render(placement, self.menu.as_ref(), self.background);
+            gpu.render(placement, &layers, self.settings.background);
             return;
         }
         let (Some(window), Some(surface)) = (&self.window, &mut self.cpu) else { return };
@@ -130,9 +152,9 @@ impl App {
         surface.resize(w, h).expect("failed to resize surface");
         let mut buf = surface.buffer_mut().expect("failed to get surface buffer");
         let image = self.frames.get(self.frame).map(|(img, _)| img);
-        render::draw(&mut buf, w.get(), h.get(), image, placement, self.background, &mut self.scaled);
-        for panel in self.menu.iter().flat_map(Menu::panels) {
-            render::draw_overlay(&mut buf, w.get(), h.get(), panel);
+        render::draw(&mut buf, w.get(), h.get(), image, placement, self.settings.background, &mut self.scaled);
+        for layer in layers {
+            render::draw_overlay(&mut buf, w.get(), h.get(), layer);
         }
         buf.present().expect("failed to present");
         if let Some(proxy) = self.start_gpu.take() {
@@ -144,7 +166,7 @@ impl App {
                 });
             }
             thread::spawn(move || {
-                let _ = proxy.send_event(Event::Font(menu::Text::load()));
+                let _ = proxy.send_event(Event::Font(ui::Text::load()));
             });
         }
     }
@@ -241,10 +263,13 @@ impl App {
             Action::TogglePause => self.toggle_pause(),
             Action::Fullscreen => self.set_fullscreen(!self.is_fullscreen()),
             Action::SetBackground(background) => {
-                self.background = background;
+                self.settings.background = background;
+                self.settings.save();
                 self.request_redraw();
             }
-            Action::OpenFolder => open_containing_folder(&self.path),
+            Action::PickColor => self.open_picker(),
+            Action::Export(format) => self.export(format),
+            Action::ShowInFolder => show_in_folder(&self.path),
         }
     }
 
@@ -253,7 +278,8 @@ impl App {
         let size = window.inner_size();
         let animated = self.frames.len() > 1 || !self.all_frames;
         let scale = window.scale_factor();
-        self.menu = Some(Menu::open(text, animated, self.background, self.cursor, (size.width, size.height), scale));
+        let background = (self.settings.background, self.settings.solid_color);
+        self.menu = Some(Menu::open(text, animated, background, self.cursor, (size.width, size.height), scale));
         window.request_redraw();
     }
 
@@ -312,6 +338,86 @@ impl App {
         used
     }
 
+    /// Saves the image as `format` beside the original, on a worker thread;
+    /// the result comes back as `Event::Exported`.
+    fn export(&self, format: export::Format) {
+        let Some(image) = self.image() else { return };
+        // Animation frames aren't kept anywhere else; stills are re-read at full quality.
+        let source = if self.animated { export::Source::frame(image) } else { export::Source::File(self.path.clone()) };
+        let (original, orientation, proxy) = (self.path.clone(), self.view.orientation(), self.proxy.clone());
+        thread::spawn(move || {
+            let _ = proxy.send_event(Event::Exported(export::export(source, &original, orientation, format)));
+        });
+    }
+
+    /// Opens the color picker at the cursor, previewing its color as the background.
+    fn open_picker(&mut self) {
+        let (Some(window), Some(text)) = (&self.window, &mut self.text) else { return };
+        let size = window.inner_size();
+        let picker = Picker::open(text, self.settings.solid_color, self.cursor, (size.width, size.height), window.scale_factor());
+        let color = picker.color();
+        self.before_picker = self.settings;
+        self.picker = Some(picker);
+        self.set_solid_color(color);
+    }
+
+    /// Selects the solid background in `color`.
+    fn set_solid_color(&mut self, color: u32) {
+        self.settings.solid_color = color;
+        self.settings.background = Background::Solid(color);
+        self.request_redraw();
+    }
+
+    /// Closes the color picker, keeping and saving its color or restoring the previous background.
+    fn close_picker(&mut self, keep: bool) {
+        let Some(mut picker) = self.picker.take() else { return };
+        if keep {
+            picker.finish_typing();
+            self.set_solid_color(picker.color());
+            self.settings.save();
+        } else {
+            self.settings = self.before_picker;
+        }
+        self.request_redraw();
+    }
+
+    /// Keyboard handling while the picker is open; it takes every key, since
+    /// letters like F are hex digits.
+    fn picker_key(&mut self, key: Key<&str>) {
+        let (Some(picker), Some(text)) = (&mut self.picker, &mut self.text) else { return };
+        match key {
+            Key::Named(NamedKey::Enter) => self.close_picker(true),
+            Key::Named(NamedKey::Escape) => self.close_picker(false),
+            Key::Named(NamedKey::Backspace) => {
+                picker.backspace(text);
+                let color = picker.color();
+                self.set_solid_color(color);
+            }
+            Key::Character(s) => {
+                for digit in s.chars().filter(char::is_ascii_hexdigit) {
+                    picker.type_digit(text, digit);
+                }
+                let color = picker.color();
+                self.set_solid_color(color);
+            }
+            _ => {}
+        }
+    }
+
+    /// Left button while the picker is open: drags its controls; a click
+    /// outside it keeps the color and closes it.
+    fn picker_mouse(&mut self, pressed: bool) {
+        let (Some(picker), Some(text)) = (&mut self.picker, &mut self.text) else { return };
+        if !pressed {
+            picker.release();
+        } else if !picker.layer.contains(self.cursor) {
+            self.close_picker(true);
+        } else if picker.press(text, self.cursor) {
+            let color = picker.color();
+            self.set_solid_color(color);
+        }
+    }
+
     fn request_redraw(&self) {
         if let Some(window) = &self.window {
             window.request_redraw();
@@ -334,24 +440,66 @@ impl App {
     }
 }
 
-/// Shows the image's folder in the system file manager, selecting it where supported.
-fn open_containing_folder(path: &Path) {
+/// Opens the image's folder in the system file manager with the image selected.
+fn show_in_folder(path: &Path) {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    #[cfg(target_os = "macos")]
-    let command = std::process::Command::new("open").arg("-R").arg(&path).spawn();
-    #[cfg(windows)]
-    let command = std::process::Command::new("explorer").arg({
-        let mut arg = std::ffi::OsString::from("/select,");
-        arg.push(&path);
-        arg
-    }).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let command = std::process::Command::new("xdg-open").arg(path.parent().unwrap_or(Path::new("."))).spawn();
-    match command {
-        // Reap the child in the background so it doesn't linger as a zombie.
-        Ok(mut child) => drop(thread::spawn(move || child.wait())),
-        Err(e) => eprintln!("rimg: couldn't open file manager: {e}"),
+    // Off the main thread: this waits for the file manager (or its launcher) to
+    // answer, which also reaps the child process.
+    thread::spawn(move || {
+        if let Err(e) = reveal(&path) {
+            eprintln!("rimg: couldn't open file manager: {e}");
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn reveal(path: &Path) -> std::io::Result<()> {
+    Command::new("open").arg("-R").arg(path).status().map(drop)
+}
+
+#[cfg(windows)]
+fn reveal(path: &Path) -> std::io::Result<()> {
+    let mut select = std::ffi::OsString::from("/select,");
+    select.push(path);
+    // Explorer's exit code is 1 even when it worked, so only a failure to start counts.
+    Command::new("explorer").arg(select).status().map(drop)
+}
+
+/// Uses the freedesktop file manager interface (Dolphin, Nautilus, Nemo and
+/// others implement it), which selects the file. Without one, xdg-open can only
+/// open the folder.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn reveal(path: &Path) -> std::io::Result<()> {
+    let selected = Command::new("dbus-send")
+        .args(["--session", "--print-reply", "--dest=org.freedesktop.FileManager1", "--type=method_call"])
+        .args(["/org/freedesktop/FileManager1", "org.freedesktop.FileManager1.ShowItems"])
+        .arg(format!("array:string:{}", file_uri(path)))
+        .arg("string:")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !selected {
+        Command::new("xdg-open").arg(path.parent().unwrap_or(Path::new("."))).status()?;
     }
+    Ok(())
+}
+
+/// A `file://` URI for an absolute path. Escapes everything but unreserved
+/// characters and slashes, commas included, since dbus-send splits arrays on them.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn file_uri(path: &Path) -> String {
+    use std::fmt::Write;
+    use std::os::unix::ffi::OsStrExt;
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            uri.push(byte as char);
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri
 }
 
 fn frame_delay(delay: Duration) -> Duration {
@@ -390,7 +538,10 @@ impl ApplicationHandler<Event> for App {
                 self.all_frames = true;
                 self.add_frame((img, Duration::ZERO));
             }
-            Event::Frame(frame) => self.add_frame(frame),
+            Event::Frame(frame) => {
+                self.animated = true;
+                self.add_frame(frame);
+            }
             Event::AnimationComplete if self.frames.is_empty() => {
                 eprintln!("rimg: {}: animation has no frames", self.name);
                 event_loop.exit();
@@ -404,6 +555,14 @@ impl ApplicationHandler<Event> for App {
             Event::Gpu(Err(e)) => eprintln!("rimg: GPU unavailable, using CPU rendering: {e}"),
             Event::Font(Ok(text)) => self.text = Some(text),
             Event::Font(Err(e)) => eprintln!("rimg: menu unavailable: {e}"),
+            Event::Exported(Ok(path)) => show_in_folder(&path),
+            Event::Exported(Err(e)) => {
+                eprintln!("rimg: export failed: {e}");
+                // No in-window messages yet; the title is the one place it shows.
+                if let Some(window) = &self.window {
+                    window.set_title(&format!("Export failed: {e} - rimg"));
+                }
+            }
         }
     }
 
@@ -421,6 +580,7 @@ impl ApplicationHandler<Event> for App {
                 event: KeyEvent { state: ElementState::Pressed, logical_key, .. },
                 ..
             } => match logical_key.as_ref() {
+                ref key if self.picker.is_some() => self.picker_key(key.clone()),
                 ref key if self.menu.is_some() && self.menu_key(key.clone()) => {}
                 Key::Named(NamedKey::Escape) if self.is_fullscreen() => self.set_fullscreen(false),
                 Key::Named(NamedKey::Escape) | Key::Character("q") => event_loop.exit(),
@@ -456,13 +616,21 @@ impl ApplicationHandler<Event> for App {
                     if menu.hover(text, pos) {
                         self.request_redraw();
                     }
+                } else if let (Some(picker), Some(text)) = (&mut self.picker, &mut self.text) {
+                    if picker.drag(text, pos) {
+                        let color = picker.color();
+                        self.set_solid_color(color);
+                    }
                 } else if let Some(last) = self.drag {
                     self.drag = Some(pos);
                     self.update_view(|v, win, img| v.pan(pos.0 - last.0, pos.1 - last.1, win, img));
                 }
                 self.cursor = pos;
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => self.open_menu(),
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+                self.close_picker(true);
+                self.open_menu();
+            }
             // While the menu is open, a left click picks an item or dismisses it.
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if self.menu.is_some() => {
                 let pick = match (&mut self.menu, &mut self.text) {
@@ -470,6 +638,9 @@ impl ApplicationHandler<Event> for App {
                     _ => Pick::Dismiss,
                 };
                 self.apply_pick(pick);
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } if self.picker.is_some() => {
+                self.picker_mouse(state == ElementState::Pressed);
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 let grabbing = state == ElementState::Pressed;
@@ -480,6 +651,9 @@ impl ApplicationHandler<Event> for App {
             }
             WindowEvent::Resized(size) => {
                 self.close_menu();
+                if let Some(picker) = &mut self.picker {
+                    picker.keep_inside((size.width, size.height));
+                }
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(size.width, size.height);
                 }
@@ -559,21 +733,36 @@ fn main() {
         dims_rx,
         frames: Vec::new(),
         frame: 0,
+        animated: false,
         all_frames: false,
         paused: false,
         next_frame_at: None,
         scaled: None,
         view: View::new(),
-        background: Background::default(),
+        settings: Settings::load(),
         cursor: (0.0, 0.0),
         drag: None,
         window: None,
         cpu: None,
         gpu: None,
         menu: None,
+        picker: None,
+        before_picker: Settings::default(),
         text: None,
         use_gpu,
         start_gpu: Some(event_loop.create_proxy()),
+        proxy: event_loop.create_proxy(),
     };
     event_loop.run_app(&mut app).expect("event loop failed");
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_uri_escapes() {
+        let uri = file_uri(Path::new("/tmp/odd name, here/caf\u{e9}~1.png"));
+        assert_eq!(uri, "file:///tmp/odd%20name%2C%20here/caf%C3%A9~1.png");
+    }
 }

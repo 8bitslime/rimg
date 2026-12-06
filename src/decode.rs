@@ -8,7 +8,7 @@ use std::time::Duration;
 use image::codecs::gif::GifDecoder;
 use image::codecs::png::PngDecoder;
 use image::codecs::webp::WebPDecoder;
-use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
 use jxl_oxide::{EnumColourEncoding, InitializeResult, JxlImage, RenderingIntent};
 use libheif_rs::{ColorSpace, FileTypeResult, HeifContext, LibHeif, RgbChroma};
 
@@ -35,6 +35,31 @@ impl Image {
             }
         }
         Image { width, height, pixels, has_alpha }
+    }
+}
+
+/// Decoded pixels before premultiplication: straight-alpha 0xAARRGGBB, row-major.
+struct Straight {
+    width: u32,
+    height: u32,
+    pixels: Vec<u32>,
+    has_alpha: bool,
+}
+
+impl From<Straight> for Image {
+    fn from(s: Straight) -> Image {
+        Image::new(s.width, s.height, s.pixels, s.has_alpha)
+    }
+}
+
+impl From<Straight> for DynamicImage {
+    fn from(s: Straight) -> DynamicImage {
+        let raw = s.pixels.iter().flat_map(|p| {
+            let [a, r, g, b] = p.to_be_bytes();
+            [r, g, b, a]
+        });
+        let rgba = DynamicImage::from(RgbaImage::from_raw(s.width, s.height, raw.collect()).unwrap());
+        if s.has_alpha { rgba } else { rgba.into_rgb8().into() }
     }
 }
 
@@ -102,9 +127,19 @@ pub fn probe(data: &[u8], path: &Path) -> Option<(u32, u32)> {
 /// Decodes `data`. `path` is only consulted for its extension when the content isn't recognized.
 pub fn decode(data: &[u8], path: &Path) -> Result<Image> {
     match kind(data) {
-        Kind::Jxl => decode_jxl(data),
-        Kind::Heif => decode_heif(data),
+        Kind::Jxl => decode_jxl(data).map(Image::from),
+        Kind::Heif => decode_heif(data).map(Image::from),
         Kind::Generic => decode_generic(data, path),
+    }
+}
+
+/// Decodes `data` for export: straight alpha, at the source's full bit depth
+/// where `image` decodes it, with its EXIF orientation applied as `decode` does.
+pub fn decode_full(data: &[u8], path: &Path) -> Result<DynamicImage> {
+    match kind(data) {
+        Kind::Jxl => decode_jxl(data).map(DynamicImage::from),
+        Kind::Heif => decode_heif(data).map(DynamicImage::from),
+        Kind::Generic => decode_dynamic(data, path),
     }
 }
 
@@ -145,13 +180,18 @@ pub fn animation(data: &[u8]) -> Option<Box<dyn Iterator<Item = Result<Frame>> +
     })))
 }
 
-fn decode_generic(data: &[u8], path: &Path) -> Result<Image> {
+fn decode_dynamic(data: &[u8], path: &Path) -> Result<DynamicImage> {
     let mut decoder = reader(data, path)?.into_decoder().map_err(|e| e.to_string())?;
     let orientation = decoder.orientation().ok();
     let mut img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     if let Some(o) = orientation {
         img.apply_orientation(o);
     }
+    Ok(img)
+}
+
+fn decode_generic(data: &[u8], path: &Path) -> Result<Image> {
+    let img = decode_dynamic(data, path)?;
     let has_alpha = img.color().has_alpha();
     let rgba = img.into_rgba8();
     let (width, height) = rgba.dimensions();
@@ -159,7 +199,7 @@ fn decode_generic(data: &[u8], path: &Path) -> Result<Image> {
     Ok(Image::new(width, height, pixels, has_alpha))
 }
 
-fn decode_jxl(data: &[u8]) -> Result<Image> {
+fn decode_jxl(data: &[u8]) -> Result<Straight> {
     let mut img = JxlImage::builder().read(data).map_err(|e| e.to_string())?;
     img.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Relative));
     let render = img.render_frame(0).map_err(|e| e.to_string())?;
@@ -177,10 +217,10 @@ fn decode_jxl(data: &[u8]) -> Result<Image> {
             _ => pack([c[0], c[1], c[2], c[3]]),
         })
         .collect();
-    Ok(Image::new(width, height, pixels, channels == 2 || channels >= 4))
+    Ok(Straight { width, height, pixels, has_alpha: channels == 2 || channels >= 4 })
 }
 
-fn decode_heif(data: &[u8]) -> Result<Image> {
+fn decode_heif(data: &[u8]) -> Result<Straight> {
     let ctx = HeifContext::read_from_bytes(data).map_err(|e| e.to_string())?;
     let handle = ctx.primary_image_handle().map_err(|e| e.to_string())?;
     let has_alpha = handle.has_alpha_channel();
@@ -196,7 +236,7 @@ fn decode_heif(data: &[u8]) -> Result<Image> {
     for row in plane.data.chunks(plane.stride).take(height as usize) {
         pixels.extend(row[..width as usize * 4].as_chunks::<4>().0.iter().map(|&c| pack(c)));
     }
-    Ok(Image::new(width, height, pixels, has_alpha))
+    Ok(Straight { width, height, pixels, has_alpha })
 }
 
 /// Reads the image size from the `ispe` properties of a HEIF/AVIF file. Thumbnails and grid
