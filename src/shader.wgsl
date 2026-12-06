@@ -12,6 +12,9 @@ struct Params {
     // y: 1 if the surface is sRGB (shader output must be linear),
     // z: checkerboard cell size in pixels.
     flags: vec4<f32>,
+    // Colors (rgb) of the even and odd checkerboard cells behind transparent pixels.
+    checker_even: vec4<f32>,
+    checker_odd: vec4<f32>,
 }
 
 @group(0) @binding(0) var tex: texture_2d<f32>;
@@ -44,8 +47,8 @@ fn fs_image(in: VsOut) -> @location(0) vec4<f32> {
     var rgb = c.rgb;
     if params.flags.x > 0.5 {
         let cell = vec2<u32>(in.pos.xy / params.flags.z);
-        let bg = select(0.4, 0.6, ((cell.x + cell.y) & 1u) == 0u);
-        rgb += vec3<f32>(bg) * (1.0 - c.a);
+        let bg = select(params.checker_odd.rgb, params.checker_even.rgb, ((cell.x + cell.y) & 1u) == 0u);
+        rgb += bg * (1.0 - c.a);
     }
     if params.flags.y > 0.5 {
         rgb = srgb_to_linear(rgb);

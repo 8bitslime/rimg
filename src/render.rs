@@ -1,13 +1,34 @@
 use std::thread;
 
 use crate::decode::Image;
-use crate::menu::Menu;
+use crate::menu::Panel;
 use crate::view::Placement;
 
-const BACKGROUND: u32 = 0x1e1e1e;
-const CHECKER_LIGHT: u32 = 0x999999;
-const CHECKER_DARK: u32 = 0x666666;
+/// Window background around the image.
+pub const BACKGROUND: u32 = 0x1e1e1e;
 const CHECKER_SIZE_LOG2: u32 = 3;
+
+/// What shows through transparent parts of the image.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Background {
+    #[default]
+    CheckeredDark,
+    CheckeredLight,
+    /// The window background color.
+    Solid,
+}
+
+impl Background {
+    /// Colors (0x00RRGGBB) of the even and odd checkerboard cells; equal for a solid background.
+    pub fn colors(self) -> (u32, u32) {
+        match self {
+            Background::CheckeredDark => (0x464646, 0x333333),
+            Background::CheckeredLight => (0xffffff, 0xcccccc),
+            Background::Solid => (BACKGROUND, BACKGROUND),
+        }
+    }
+}
+
 /// Marks a screen row/column that falls outside the image.
 const OUTSIDE: u32 = u32::MAX;
 
@@ -18,9 +39,17 @@ pub struct Scaled {
     pixels: Vec<u32>,
 }
 
-/// Draws `image` at `p` into a `bw`x`bh` 0RGB buffer.
-pub fn draw(buf: &mut [u32], bw: u32, bh: u32, image: Option<&Image>, p: Placement, cache: &mut Option<Scaled>) {
-    buf.fill(BACKGROUND);
+/// Draws `image` at `p` over `background` into a `bw`x`bh` 0RGB buffer.
+pub fn draw(
+    buf: &mut [u32],
+    bw: u32,
+    bh: u32,
+    image: Option<&Image>,
+    p: Placement,
+    background: Background,
+    cache: &mut Option<Scaled>,
+) {
+    fill_background(buf, bw, background);
     let Some(img) = image else { return };
 
     // Zooming out samples a filtered copy at the on-screen size; zooming in samples the original.
@@ -74,17 +103,27 @@ pub fn draw(buf: &mut [u32], bw: u32, bh: u32, image: Option<&Image>, p: Placeme
             }
             continue;
         }
-        let cy = y as u32 >> CHECKER_SIZE_LOG2;
-        for (x, (d, &u)) in drow.iter_mut().zip(umap).enumerate() {
-            let cx = (x0 + x) as u32 >> CHECKER_SIZE_LOG2;
-            let bg = if (cx + cy) & 1 == 0 { CHECKER_LIGHT } else { CHECKER_DARK };
-            *d = blend(pixel(u), bg);
+        // The buffer already holds the background.
+        for (d, &u) in drow.iter_mut().zip(umap) {
+            *d = blend(pixel(u), *d);
         }
     }
 }
 
-/// Copies an opaque overlay (the menu) onto the buffer at (`x`, `y`), clipped to the buffer.
-pub fn draw_overlay(buf: &mut [u32], bw: u32, bh: u32, menu: &Menu) {
+/// Fills the whole buffer with the background, its checkerboard aligned to the window.
+fn fill_background(buf: &mut [u32], bw: u32, background: Background) {
+    let (even, odd) = background.colors();
+    for (y, row) in buf.chunks_exact_mut(bw as usize).enumerate() {
+        let cy = y as u32 >> CHECKER_SIZE_LOG2;
+        for (x, d) in row.iter_mut().enumerate() {
+            let cx = x as u32 >> CHECKER_SIZE_LOG2;
+            *d = if (cx + cy) & 1 == 0 { even } else { odd };
+        }
+    }
+}
+
+/// Copies an opaque overlay (a menu panel) onto the buffer at its position, clipped to the buffer.
+pub fn draw_overlay(buf: &mut [u32], bw: u32, bh: u32, menu: &Panel) {
     let x0 = menu.x.clamp(0, bw as i32) as usize;
     let x1 = (menu.x + menu.width as i32).clamp(0, bw as i32) as usize;
     for row in 0..menu.height as i32 {

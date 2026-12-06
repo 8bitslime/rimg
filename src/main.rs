@@ -19,7 +19,8 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use decode::Image;
-use menu::{Action, Menu};
+use menu::{Action, Menu, Pick};
+use render::Background;
 use view::{Placement, View};
 
 type Loaded = decode::Result<Image>;
@@ -65,6 +66,8 @@ struct App {
     next_frame_at: Option<Instant>,
     scaled: Option<render::Scaled>,
     view: View,
+    /// What shows through transparent pixels.
+    background: Background,
     cursor: (f64, f64),
     /// Last cursor position while dragging to pan.
     drag: Option<(f64, f64)>,
@@ -76,8 +79,6 @@ struct App {
     menu: Option<Menu>,
     /// Menu font, loaded in the background after the first frame.
     text: Option<menu::Text>,
-    /// Last menu version drawn, so a new menu always looks changed to the GPU.
-    menu_version: u64,
     /// False when `RIMG_RENDERER=cpu`.
     use_gpu: bool,
     /// Starts GPU and font setup after the first CPU frame. Starting it earlier slows that
@@ -118,7 +119,7 @@ impl App {
             None => Placement { zoom: 1.0, x: 0.0, y: 0.0, orientation: Default::default() },
         };
         if let Some(gpu) = &mut self.gpu {
-            gpu.render(placement, self.menu.as_ref());
+            gpu.render(placement, self.menu.as_ref(), self.background);
             return;
         }
         let (Some(window), Some(surface)) = (&self.window, &mut self.cpu) else { return };
@@ -129,9 +130,9 @@ impl App {
         surface.resize(w, h).expect("failed to resize surface");
         let mut buf = surface.buffer_mut().expect("failed to get surface buffer");
         let image = self.frames.get(self.frame).map(|(img, _)| img);
-        render::draw(&mut buf, w.get(), h.get(), image, placement, &mut self.scaled);
-        if let Some(menu) = &self.menu {
-            render::draw_overlay(&mut buf, w.get(), h.get(), menu);
+        render::draw(&mut buf, w.get(), h.get(), image, placement, self.background, &mut self.scaled);
+        for panel in self.menu.iter().flat_map(Menu::panels) {
+            render::draw_overlay(&mut buf, w.get(), h.get(), panel);
         }
         buf.present().expect("failed to present");
         if let Some(proxy) = self.start_gpu.take() {
@@ -239,6 +240,10 @@ impl App {
             Action::FlipVertical => self.update_view(|v, _, _| v.flip_vertically()),
             Action::TogglePause => self.toggle_pause(),
             Action::Fullscreen => self.set_fullscreen(!self.is_fullscreen()),
+            Action::SetBackground(background) => {
+                self.background = background;
+                self.request_redraw();
+            }
             Action::OpenFolder => open_containing_folder(&self.path),
         }
     }
@@ -247,17 +252,26 @@ impl App {
         let (Some(window), Some(text)) = (&self.window, &mut self.text) else { return };
         let size = window.inner_size();
         let animated = self.frames.len() > 1 || !self.all_frames;
-        let menu = Menu::open(text, animated, self.cursor, (size.width, size.height), window.scale_factor(), self.menu_version);
-        self.menu_version = menu.version;
-        self.menu = Some(menu);
+        let scale = window.scale_factor();
+        self.menu = Some(Menu::open(text, animated, self.background, self.cursor, (size.width, size.height), scale));
         window.request_redraw();
     }
 
     fn close_menu(&mut self) {
-        if self.menu.take().is_some()
-            && let Some(window) = &self.window
-        {
-            window.request_redraw();
+        if self.menu.take().is_some() {
+            self.request_redraw();
+        }
+    }
+
+    /// Acts on a menu click or Enter.
+    fn apply_pick(&mut self, pick: Pick) {
+        match pick {
+            Pick::Action(action) => {
+                self.close_menu();
+                self.perform(action);
+            }
+            Pick::Stay => self.request_redraw(),
+            Pick::Dismiss => self.close_menu(),
         }
     }
 
@@ -265,30 +279,43 @@ impl App {
     /// doesn't use; those close it and then act as usual.
     fn menu_key(&mut self, key: Key<&str>) -> bool {
         let (Some(menu), Some(text)) = (&mut self.menu, &mut self.text) else { return false };
-        let changed = match key {
-            Key::Named(NamedKey::ArrowDown) => menu.step(text, 1),
-            Key::Named(NamedKey::ArrowUp) => menu.step(text, -1),
+        let used = match key {
+            Key::Named(NamedKey::ArrowDown) => {
+                menu.step(text, 1);
+                true
+            }
+            Key::Named(NamedKey::ArrowUp) => {
+                menu.step(text, -1);
+                true
+            }
+            Key::Named(NamedKey::ArrowRight) => menu.enter_submenu(text),
+            Key::Named(NamedKey::ArrowLeft) => menu.leave_submenu(text),
             Key::Named(NamedKey::Enter | NamedKey::Space) => {
-                let action = menu.hovered_action();
-                self.close_menu();
-                if let Some(action) = action {
-                    self.perform(action);
-                }
+                let pick = menu.activate(text);
+                self.apply_pick(pick);
                 return true;
             }
             Key::Named(NamedKey::Escape) => {
-                self.close_menu();
-                return true;
+                if !menu.leave_submenu(text) {
+                    self.close_menu();
+                    return true;
+                }
+                true
             }
-            _ => {
-                self.close_menu();
-                return false;
-            }
+            _ => false,
         };
-        if changed && let Some(window) = &self.window {
+        if used {
+            self.request_redraw();
+        } else {
+            self.close_menu();
+        }
+        used
+    }
+
+    fn request_redraw(&self) {
+        if let Some(window) = &self.window {
             window.request_redraw();
         }
-        true
     }
 
     fn is_fullscreen(&self) -> bool {
@@ -426,10 +453,8 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x, position.y);
                 if let (Some(menu), Some(text)) = (&mut self.menu, &mut self.text) {
-                    if menu.hover(text, pos)
-                        && let Some(window) = &self.window
-                    {
-                        window.request_redraw();
+                    if menu.hover(text, pos) {
+                        self.request_redraw();
                     }
                 } else if let Some(last) = self.drag {
                     self.drag = Some(pos);
@@ -440,11 +465,11 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => self.open_menu(),
             // While the menu is open, a left click picks an item or dismisses it.
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if self.menu.is_some() => {
-                let action = self.menu.as_ref().and_then(|m| m.action_at(self.cursor));
-                self.close_menu();
-                if let Some(action) = action {
-                    self.perform(action);
-                }
+                let pick = match (&mut self.menu, &mut self.text) {
+                    (Some(menu), Some(text)) => menu.click(text, self.cursor),
+                    _ => Pick::Dismiss,
+                };
+                self.apply_pick(pick);
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 let grabbing = state == ElementState::Pressed;
@@ -539,6 +564,7 @@ fn main() {
         next_frame_at: None,
         scaled: None,
         view: View::new(),
+        background: Background::default(),
         cursor: (0.0, 0.0),
         drag: None,
         window: None,
@@ -546,7 +572,6 @@ fn main() {
         gpu: None,
         menu: None,
         text: None,
-        menu_version: 0,
         use_gpu,
         start_gpu: Some(event_loop.create_proxy()),
     };

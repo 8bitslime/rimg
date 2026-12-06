@@ -11,18 +11,17 @@ use winit::window::Window;
 
 use crate::decode::Image;
 use crate::menu::Menu;
+use crate::render::Background;
 use crate::view::Placement;
-
-/// Background gray; matches `render::BACKGROUND`.
-const BACKGROUND: f64 = 0x1e as f64 / 255.0;
 const CHECKER_SIZE: f32 = 8.0;
 /// Texture format of uploaded images. Matches the byte order of `Image` pixels
 /// (0xAARRGGBB in little-endian memory), so uploads need no conversion.
 const IMAGE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 /// Surface format the image pipeline is compiled for up front; the common case on all backends.
 const LIKELY_SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
-/// Bytes of the `Params` uniform in shader.wgsl.
-const PARAMS_SIZE: u64 = 64;
+/// The `Params` uniform in shader.wgsl, one row per field.
+type Params = [[f32; 4]; 6];
+const PARAMS_SIZE: u64 = size_of::<Params>() as u64;
 
 /// Device and pipelines, created off the main thread.
 pub struct GpuContext {
@@ -258,6 +257,40 @@ fn create_image_pipeline(
     })
 }
 
+impl GpuContext {
+    /// A texture of `width`x`height` image pixels (zero-filled, so transparent) at (`x`, `y`),
+    /// with its own params.
+    fn create_tile(&self, x: u32, y: u32, width: u32, height: u32, mip_level_count: u32) -> Tile {
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("image"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: IMAGE_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let params = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("params"),
+            size: PARAMS_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let view = texture.create_view(&Default::default());
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("image"),
+            layout: &self.image_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.image_sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
+            ],
+        });
+        Tile { x, y, width, height, texture, params, bind_group }
+    }
+}
+
 /// One texture covering part of the image, for images larger than the max texture size.
 struct Tile {
     /// Position and size in image pixels.
@@ -277,7 +310,7 @@ struct Uploaded {
     has_alpha: bool,
 }
 
-/// The menu's texture, drawn over the image.
+/// A menu panel's texture, drawn over the image.
 struct Overlay {
     tile: Tile,
     version: u64,
@@ -288,8 +321,12 @@ pub struct Renderer {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
+    /// A transparent texel stretched over the window, so the image shader draws
+    /// just the background behind it.
+    backdrop: Tile,
     image: Option<Uploaded>,
-    overlay: Option<Overlay>,
+    /// One per open menu panel, in drawing order.
+    overlays: Vec<Overlay>,
 }
 
 impl Renderer {
@@ -323,7 +360,8 @@ impl Renderer {
         if format != LIKELY_SURFACE_FORMAT {
             ctx.image_pipeline = create_image_pipeline(&ctx.device, &ctx.image_pipeline_layout, &ctx.shader, format);
         }
-        Ok(Renderer { ctx, window, surface, config, image: None, overlay: None })
+        let backdrop = ctx.create_tile(0, 0, 1, 1, 1);
+        Ok(Renderer { ctx, window, surface, config, backdrop, image: None, overlays: Vec::new() })
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -357,43 +395,13 @@ impl Renderer {
             for x in (0..img.width).step_by(max as usize) {
                 let (width, height) = ((img.width - x).min(max), (img.height - y).min(max));
                 let mip_level_count = 32 - width.max(height).leading_zeros();
-                let tile = self.create_tile(x, y, width, height, mip_level_count);
+                let tile = self.ctx.create_tile(x, y, width, height, mip_level_count);
                 self.write_tile(&mut encoder, &tile, img.width, &img.pixels);
                 tiles.push(tile);
             }
         }
         self.ctx.queue.submit([encoder.finish()]);
         self.image = Some(Uploaded { width: img.width, height: img.height, tiles, has_alpha: img.has_alpha });
-    }
-
-    fn create_tile(&self, x: u32, y: u32, width: u32, height: u32, mip_level_count: u32) -> Tile {
-        let texture = self.ctx.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("image"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: IMAGE_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let params = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("params"),
-            size: PARAMS_SIZE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let view = texture.create_view(&Default::default());
-        let bind_group = self.ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("image"),
-            layout: &self.ctx.image_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.ctx.image_sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: params.as_entire_binding() },
-            ],
-        });
-        Tile { x, y, width, height, texture, params, bind_group }
     }
 
     /// Copies the tile's region of a `src_width`-wide pixel buffer into its texture and rebuilds the mips.
@@ -451,25 +459,32 @@ impl Renderer {
         }
     }
 
-    /// Uploads the menu if it changed since the last call; `None` hides it.
-    pub fn set_overlay(&mut self, menu: Option<&Menu>) {
-        let Some(menu) = menu else {
-            self.overlay = None;
-            return;
-        };
-        if self.overlay.as_ref().is_some_and(|o| o.version == menu.version) {
-            return;
-        }
-        let reuse = self.overlay.take().filter(|o| (o.tile.width, o.tile.height) == (menu.width, menu.height));
-        let tile = reuse.map_or_else(|| self.create_tile(0, 0, menu.width, menu.height, 1), |o| o.tile);
+    /// Uploads the menu's panels that changed since the last call; `None` hides the menu.
+    fn set_overlays(&mut self, menu: Option<&Menu>) {
+        let mut old = std::mem::take(&mut self.overlays).into_iter();
         let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
-        self.write_tile(&mut encoder, &tile, menu.width, &menu.pixels);
+        for panel in menu.into_iter().flat_map(Menu::panels) {
+            let overlay = match old.next() {
+                Some(o) if o.version == panel.version => o,
+                prev => {
+                    let reuse = prev.filter(|o| (o.tile.width, o.tile.height) == (panel.width, panel.height));
+                    let tile = reuse.map_or_else(|| self.ctx.create_tile(0, 0, panel.width, panel.height, 1), |o| o.tile);
+                    self.write_tile(&mut encoder, &tile, panel.width, &panel.pixels);
+                    Overlay { tile, version: panel.version }
+                }
+            };
+            self.overlays.push(overlay);
+        }
         self.ctx.queue.submit([encoder.finish()]);
-        self.overlay = Some(Overlay { tile, version: menu.version });
     }
 
-    pub fn render(&mut self, placement: Placement, menu: Option<&Menu>) {
-        self.set_overlay(menu);
+    fn write_params(&self, buffer: &wgpu::Buffer, params: Params) {
+        let bytes: Vec<u8> = params.as_flattened().iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.ctx.queue.write_buffer(buffer, 0, &bytes);
+    }
+
+    pub fn render(&mut self, placement: Placement, menu: Option<&Menu>, background: Background) {
+        self.set_overlays(menu);
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -487,6 +502,21 @@ impl Renderer {
         let view = frame.texture.create_view(&Default::default());
         let srgb = self.config.format.is_srgb();
         let (ww, wh) = (self.config.width as f32, self.config.height as f32);
+        let srgb_flag = if srgb { 1.0 } else { 0.0 };
+        let (even, odd) = background.colors();
+        let [even, odd] = [even, odd].map(|c| {
+            let channel = |shift: u32| ((c >> shift) & 0xff) as f32 / 255.0;
+            [channel(16), channel(8), channel(0), 0.0]
+        });
+
+        self.write_params(&self.backdrop.params, [
+            [-1.0, 1.0, 1.0, -1.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, srgb_flag, CHECKER_SIZE, 0.0],
+            even,
+            odd,
+        ]);
 
         if let Some(img) = &self.image {
             // Whole pixels at the image origin keep 1:1 zoom from sampling between texels.
@@ -507,79 +537,66 @@ impl Renderer {
                 let (top_left, top_right, bottom_left) = (uv(u0, v0), uv(u1, v0), uv(u0, v1));
                 let (x0, y0) = (ox + u0 * zoom, oy + v0 * zoom);
                 let (x1, y1) = (ox + u1 * zoom, oy + v1 * zoom);
-                let params = [
-                    x0 as f32 / ww * 2.0 - 1.0,
-                    1.0 - y0 as f32 / wh * 2.0,
-                    x1 as f32 / ww * 2.0 - 1.0,
-                    1.0 - y1 as f32 / wh * 2.0,
-                    top_left.0 as f32,
-                    top_left.1 as f32,
-                    (top_right.0 - top_left.0) as f32,
-                    (top_right.1 - top_left.1) as f32,
-                    (bottom_left.0 - top_left.0) as f32,
-                    (bottom_left.1 - top_left.1) as f32,
-                    0.0,
-                    0.0,
-                    if img.has_alpha { 1.0 } else { 0.0 },
-                    if srgb { 1.0 } else { 0.0 },
-                    CHECKER_SIZE,
-                    0.0,
-                ];
-                let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
-                self.ctx.queue.write_buffer(&tile.params, 0, &bytes);
+                self.write_params(&tile.params, [
+                    [
+                        x0 as f32 / ww * 2.0 - 1.0,
+                        1.0 - y0 as f32 / wh * 2.0,
+                        x1 as f32 / ww * 2.0 - 1.0,
+                        1.0 - y1 as f32 / wh * 2.0,
+                    ],
+                    [
+                        top_left.0 as f32,
+                        top_left.1 as f32,
+                        (top_right.0 - top_left.0) as f32,
+                        (top_right.1 - top_left.1) as f32,
+                    ],
+                    [(bottom_left.0 - top_left.0) as f32, (bottom_left.1 - top_left.1) as f32, 0.0, 0.0],
+                    [if img.has_alpha { 1.0 } else { 0.0 }, srgb_flag, CHECKER_SIZE, 0.0],
+                    even,
+                    odd,
+                ]);
             }
         }
 
-        if let (Some(overlay), Some(menu)) = (&self.overlay, menu) {
-            // Drawn opaque at whole pixels, so it samples texels 1:1.
-            let (x0, y0) = (menu.x as f32, menu.y as f32);
-            let (x1, y1) = (x0 + menu.width as f32, y0 + menu.height as f32);
-            let params = [
-                x0 / ww * 2.0 - 1.0,
-                1.0 - y0 / wh * 2.0,
-                x1 / ww * 2.0 - 1.0,
-                1.0 - y1 / wh * 2.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                0.0,
-                1.0,
-                0.0,
-                0.0,
-                0.0,
-                if srgb { 1.0 } else { 0.0 },
-                CHECKER_SIZE,
-                0.0,
-            ];
-            let bytes: Vec<u8> = params.iter().flat_map(|v| v.to_le_bytes()).collect();
-            self.ctx.queue.write_buffer(&overlay.tile.params, 0, &bytes);
+        if let Some(menu) = menu {
+            for (overlay, panel) in self.overlays.iter().zip(menu.panels()) {
+                // Drawn opaque at whole pixels, so it samples texels 1:1.
+                let (x0, y0) = (panel.x as f32, panel.y as f32);
+                let (x1, y1) = (x0 + panel.width as f32, y0 + panel.height as f32);
+                self.write_params(&overlay.tile.params, [
+                    [x0 / ww * 2.0 - 1.0, 1.0 - y0 / wh * 2.0, x1 / ww * 2.0 - 1.0, 1.0 - y1 / wh * 2.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, srgb_flag, CHECKER_SIZE, 0.0],
+                    [0.0; 4],
+                    [0.0; 4],
+                ]);
+            }
         }
 
         let mut encoder = self.ctx.device.create_command_encoder(&Default::default());
         {
-            let bg = if srgb { srgb_to_linear(BACKGROUND) } else { BACKGROUND };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: bg, g: bg, b: bg, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    // The backdrop covers every pixel.
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                 })],
                 ..Default::default()
             });
             pass.set_pipeline(&self.ctx.image_pipeline);
+            pass.set_bind_group(0, &self.backdrop.bind_group, &[]);
+            pass.draw(0..4, 0..1);
             if let Some(img) = &self.image {
                 for tile in &img.tiles {
                     pass.set_bind_group(0, &tile.bind_group, &[]);
                     pass.draw(0..4, 0..1);
                 }
             }
-            if let (Some(overlay), Some(_)) = (&self.overlay, menu) {
+            for overlay in &self.overlays {
                 pass.set_bind_group(0, &overlay.tile.bind_group, &[]);
                 pass.draw(0..4, 0..1);
             }
@@ -588,10 +605,6 @@ impl Renderer {
         self.window.pre_present_notify();
         self.ctx.queue.present(frame);
     }
-}
-
-fn srgb_to_linear(c: f64) -> f64 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
 
 fn pixel_bytes(pixels: &[u32]) -> &[u8] {
